@@ -158,7 +158,8 @@ STORES = {
 # =============================================================================
 # 2. SQLITE SNAPSHOT & PRICE CHANGE DETECTION
 # =============================================================================
-DB_PATH = Path(__file__).resolve().parent / "price_watch.db"
+import os
+DB_PATH = Path("/tmp/price_watch.db") if os.environ.get("VERCEL") else (Path(__file__).resolve().parent / "price_watch.db")
 
 
 def get_conn(db_path: Path = DB_PATH) -> sqlite3.Connection:
@@ -426,14 +427,45 @@ async def periodic_sync_loop() -> None:
         await asyncio.sleep(1800)
 
 
+_SYNC_LOCK = asyncio.Lock()
+
+
+async def ensure_data_loaded() -> None:
+    """Serverless-safe lazy sync: ensures DB has live Consumer Council data even on cold starts."""
+    init_db()
+    with get_conn() as conn:
+        count = conn.execute("SELECT COUNT(*) AS c FROM products").fetchone()["c"]
+        row = conn.execute("SELECT value FROM sync_meta WHERE key = 'last_sync'").fetchone()
+    stale = True
+    if count > 0 and row:
+        try:
+            last_dt = datetime.fromisoformat(row["value"])
+            age = (datetime.now(timezone.utc) - last_dt).total_seconds()
+            stale = age > 1800
+        except Exception:
+            stale = False
+    if count == 0 or stale:
+        async with _SYNC_LOCK:
+            with get_conn() as conn:
+                recheck = conn.execute("SELECT COUNT(*) AS c FROM products").fetchone()["c"]
+            if recheck == 0 or stale:
+                try:
+                    await sync_official_data()
+                except Exception as exc:
+                    print(f"[sync warning] Lazy sync failed: {exc}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    task = asyncio.create_task(periodic_sync_loop())
+    task = None
+    if not os.environ.get("VERCEL"):
+        task = asyncio.create_task(periodic_sync_loop())
     try:
         yield
     finally:
-        task.cancel()
+        if task:
+            task.cancel()
 
 
 app = FastAPI(title="港超市格價王 API", version="1.0.0", lifespan=lifespan)
@@ -451,7 +483,8 @@ class PriceReportPayload(BaseModel):
 
 
 @app.get("/api/health")
-def health():
+async def health():
+    await ensure_data_loaded()
     with get_conn() as conn:
         meta = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM sync_meta").fetchall()}
         total = conn.execute("SELECT COUNT(*) AS c FROM products").fetchone()["c"]
@@ -464,14 +497,15 @@ def get_stores():
 
 
 @app.get("/api/categories")
-def get_categories():
+async def get_categories():
+    await ensure_data_loaded()
     with get_conn() as conn:
         rows = conn.execute("SELECT DISTINCT cat1 FROM products ORDER BY cat1").fetchall()
     return {"categories": [r["cat1"] for r in rows if r["cat1"]]}
 
 
 @app.get("/api/products")
-def list_products(
+async def list_products(
     q: str = Query(""),
     stores: str = Query(""),
     cat1: str = Query(""),
@@ -479,6 +513,7 @@ def list_products(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
+    await ensure_data_loaded()
     selected = {s.strip().upper() for s in stores.split(",") if s.strip()} if stores else set(STORES.keys())
     with get_conn() as conn:
         sql = "SELECT * FROM products WHERE 1=1"
